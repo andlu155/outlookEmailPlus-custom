@@ -5,7 +5,7 @@ import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from outlook_web.services import mail_fetch as mail_fetch_service
 from outlook_web.services import refresh as refresh_service
@@ -240,6 +240,101 @@ class MinimalWorkbenchAndSubtractionTests(unittest.TestCase):
             self.assertTrue(payload["success"])
             self.assertEqual(len(payload["emails"]), 1)
             self.assertEqual(payload["emails"][0]["id"], "m1")
+
+    def test_cf_worker_sync_accepts_unsaved_url_and_avoids_502_on_html_error(self):
+        """POST /api/settings/cf-worker-sync-domains 应支持未保存 URL，上游返回 HTML 时返回 400 JSON（避免反代劫持 502）。"""
+        client = self.app.test_client()
+        self._login(client)
+
+        mock_ok = MagicMock()
+        mock_ok.ok = True
+        mock_ok.status_code = 200
+        mock_ok.json.return_value = {
+            "domains": ["demo1.cc.cd", "demo2.cc.cd"],
+            "defaultDomains": ["demo1.cc.cd"],
+            "title": "CF Temp Mail",
+        }
+        with patch("outlook_web.services.temp_mail_provider_cf.requests.get", return_value=mock_ok) as mock_get:
+            resp = client.post(
+                "/api/settings/cf-worker-sync-domains",
+                json={"cf_worker_base_url": "https://unsaved-worker.example.com/"},
+            )
+            self.assertEqual(resp.status_code, 200)
+            payload = resp.get_json()
+            self.assertTrue(payload["success"])
+            self.assertEqual(payload["domains"], ["demo1.cc.cd", "demo2.cc.cd"])
+            self.assertEqual(payload["default_domain"], "demo1.cc.cd")
+            self.assertEqual(mock_get.call_args.args[0], "https://unsaved-worker.example.com/open_api/settings")
+
+        mock_html = MagicMock()
+        mock_html.ok = True
+        mock_html.status_code = 200
+        mock_html.text = "<!DOCTYPE html><html><body>Cloudflare Challenge</body></html>"
+        mock_html.json.side_effect = ValueError("not json")
+        with patch("outlook_web.services.temp_mail_provider_cf.requests.get", return_value=mock_html):
+            resp_err = client.post(
+                "/api/settings/cf-worker-sync-domains",
+                json={"cf_worker_base_url": "https://frontend-page.example.com"},
+            )
+            self.assertEqual(resp_err.status_code, 400)
+            err_payload = resp_err.get_json()
+            self.assertFalse(err_payload["success"])
+            self.assertIn("HTML", err_payload["error"]["message"])
+
+    def test_verification_ai_models_fetcher_and_fallback(self):
+        """POST /api/settings/verification-ai-models 应支持拉取排序后的模型列表与 /v1/models 回退。"""
+        client = self.app.test_client()
+        self._login(client)
+
+        mock_404 = MagicMock()
+        mock_404.status_code = 404
+        mock_404.text = "Not Found"
+
+        mock_models = MagicMock()
+        mock_models.status_code = 200
+        mock_models.json.return_value = {
+            "data": [
+                {"id": "gpt-4o-mini"},
+                {"id": "deepseek-chat"},
+                {"id": "gpt-4o-mini"},
+                {"id": "models/gemini-2.0-flash"},
+            ]
+        }
+
+        with patch(
+            "outlook_web.services.verification_extractor.requests.get", side_effect=[mock_404, mock_models]
+        ) as mock_get:
+            resp = client.post(
+                "/api/settings/verification-ai-models",
+                json={"base_url": "https://api.example.com", "api_key": "sk-test-123"},
+            )
+            self.assertEqual(resp.status_code, 200)
+            payload = resp.get_json()
+            self.assertTrue(payload["success"])
+            self.assertEqual(payload["models"], ["deepseek-chat", "gemini-2.0-flash", "gpt-4o-mini"])
+            self.assertEqual(payload["count"], 3)
+            self.assertEqual(mock_get.call_args_list[0].args[0], "https://api.example.com/models")
+            self.assertEqual(mock_get.call_args_list[1].args[0], "https://api.example.com/v1/models")
+
+    def test_ai_model_picker_external_api_guide_and_svg_icons_present(self):
+        """前端应包含 AI 模型拉取选择器、对外 API 使用说明面板以及完整 SVG 删除图标。"""
+        modals_html = Path("templates/partials/modals.html").read_text(encoding="utf-8")
+        temp_js = Path("static/js/features/temp_emails.js").read_text(encoding="utf-8")
+        settings_js = Path("static/js/features/settings.js").read_text(encoding="utf-8")
+
+        for token in (
+            'id="btnFetchVerificationAiModels"',
+            'id="settingsVerificationAiModelSelect"',
+            'id="btnToggleExternalApiGuide"',
+            'id="externalApiGuideBox"',
+            "/api/external/verification-code",
+        ):
+            self.assertIn(token, modals_html)
+
+        self.assertIn("TEMP_ICON_TRASH", temp_js)
+        self.assertIn("<svg", temp_js)
+        self.assertNotIn(">🗑<", temp_js)
+        self.assertIn("safeParseJsonResponse", settings_js)
 
 
 if __name__ == "__main__":

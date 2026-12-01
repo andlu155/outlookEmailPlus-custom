@@ -1,5 +1,17 @@
 // ==================== 精简系统设置（3 Tab：基础与代理 / 刷新与推送 / 临时邮箱与系统） ====================
 
+let verificationAiModelsCache = [];
+
+async function safeParseJsonResponse(res) {
+    const text = await res.text();
+    try {
+        return JSON.parse(text);
+    } catch (_) {
+        const snippet = text.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120);
+        throw new Error(`接口返回非 JSON 响应 (HTTP ${res.status})${snippet ? '：' + snippet : ''}`);
+    }
+}
+
 function switchSettingsTab(tabName) {
     document.querySelectorAll('#settingsTabNav .settings-tab').forEach(btn => {
         btn.classList.toggle('active', btn.dataset.tab === tabName);
@@ -59,6 +71,11 @@ async function loadSettings() {
         document.getElementById('settingsVerificationAiModel').value = s.verification_ai_model || '';
         _setMaskedSecretInput('settingsVerificationAiApiKey', Boolean(s.verification_ai_api_key_set), s.verification_ai_api_key_masked);
         document.getElementById('verificationAiTestResult').textContent = '';
+        verificationAiModelsCache = [];
+        const aiPickerWrap = document.getElementById('verificationAiModelPickerWrap');
+        if (aiPickerWrap) aiPickerWrap.style.display = 'none';
+        const aiFilterEl = document.getElementById('verificationAiModelFilter');
+        if (aiFilterEl) aiFilterEl.value = '';
 
         // Tab 2: 刷新与 Telegram 推送
         document.getElementById('enableScheduledRefresh').checked = s.enable_scheduled_refresh === true || s.enable_scheduled_refresh === 'true';
@@ -81,6 +98,7 @@ async function loadSettings() {
 
         _setMaskedSecretInput('settingsExternalApiKey', Boolean(s.external_api_key_set), s.external_api_key_masked);
         document.getElementById('databaseBackupResult').textContent = '';
+        refreshExternalApiGuideExamples();
     } catch (e) {
         showToast('加载设置失败', 'error');
     }
@@ -163,7 +181,7 @@ async function saveSettings() {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload)
         });
-        const data = await res.json();
+        const data = await safeParseJsonResponse(res);
         if (data.success) {
             showToast(pickApiMessage(data, '设置已保存', 'Settings saved'), 'success');
             hideSettingsModal();
@@ -193,7 +211,7 @@ async function runProxyConnectivityTest(proxyUrl, btnEl, resultEl, defaultLabel)
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ proxy_url: proxyUrl })
         });
-        const data = await res.json();
+        const data = await safeParseJsonResponse(res);
         if (data.ok) {
             const ms = typeof data.latency_ms === 'number' ? ` (${data.latency_ms}ms)` : '';
             if (resultEl) {
@@ -223,6 +241,95 @@ async function testGlobalProxy() {
     );
 }
 
+function renderVerificationAiModelOptions(models, filterKeyword = '') {
+    const wrap = document.getElementById('verificationAiModelPickerWrap');
+    const selectEl = document.getElementById('settingsVerificationAiModelSelect');
+    const filterEl = document.getElementById('verificationAiModelFilter');
+    const modelInput = document.getElementById('settingsVerificationAiModel');
+    if (!wrap || !selectEl) return;
+
+    const kw = String(filterKeyword || '').trim().toLowerCase();
+    const list = kw ? models.filter(m => m.toLowerCase().includes(kw)) : models;
+    const currentModel = modelInput ? modelInput.value.trim() : '';
+
+    wrap.style.display = models.length ? 'block' : 'none';
+    if (filterEl) {
+        filterEl.style.display = models.length > 8 ? 'block' : 'none';
+    }
+
+    const headerLabel = kw
+        ? `-- 匹配 ${list.length} / ${models.length} 个模型，点击选择 --`
+        : `-- 请选择模型（共 ${models.length} 个）--`;
+
+    selectEl.innerHTML = `<option value="">${escapeHtml(headerLabel)}</option>` +
+        list.map(m => `<option value="${escapeHtml(m)}" ${m === currentModel ? 'selected' : ''}>${escapeHtml(m)}</option>`).join('');
+}
+
+function filterVerificationAiModels() {
+    const filterEl = document.getElementById('verificationAiModelFilter');
+    renderVerificationAiModelOptions(verificationAiModelsCache, filterEl ? filterEl.value : '');
+}
+
+function onSelectVerificationAiModel() {
+    const selectEl = document.getElementById('settingsVerificationAiModelSelect');
+    const modelInput = document.getElementById('settingsVerificationAiModel');
+    if (selectEl && modelInput && selectEl.value) {
+        modelInput.value = selectEl.value;
+    }
+}
+
+async function fetchVerificationAiModels() {
+    const btn = document.getElementById('btnFetchVerificationAiModels');
+    const resultEl = document.getElementById('verificationAiTestResult');
+    const baseUrl = document.getElementById('settingsVerificationAiBaseUrl').value.trim();
+    const aiKey = _readMaskedSecretInput('settingsVerificationAiApiKey');
+    if (!baseUrl) {
+        if (resultEl) {
+            resultEl.textContent = '❌ 请先填写 AI Base URL';
+            resultEl.style.color = 'var(--clr-danger)';
+        }
+        return;
+    }
+
+    const payload = { base_url: baseUrl };
+    if (aiKey.shouldSend && aiKey.value) payload.api_key = aiKey.value;
+
+    if (btn) { btn.disabled = true; btn.textContent = '⏳ 获取中…'; }
+    if (resultEl) resultEl.textContent = '';
+    try {
+        const res = await fetch('/api/settings/verification-ai-models', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+        });
+        const data = await safeParseJsonResponse(res);
+        if (data.success && Array.isArray(data.models)) {
+            verificationAiModelsCache = data.models;
+            const filterEl = document.getElementById('verificationAiModelFilter');
+            if (filterEl) filterEl.value = '';
+            renderVerificationAiModelOptions(verificationAiModelsCache, '');
+            const ms = typeof data.latency_ms === 'number' ? ` (${data.latency_ms}ms)` : '';
+            if (resultEl) {
+                resultEl.textContent = `✅ 已获取 ${data.models.length} 个模型${ms}，可在下方下拉选择`;
+                resultEl.style.color = 'var(--clr-success)';
+            }
+        } else {
+            const msg = (data.error && data.error.message) || data.message || '获取模型列表失败';
+            if (resultEl) {
+                resultEl.textContent = `❌ ${msg}`;
+                resultEl.style.color = 'var(--clr-danger)';
+            }
+        }
+    } catch (e) {
+        if (resultEl) {
+            resultEl.textContent = `❌ ${e.message}`;
+            resultEl.style.color = 'var(--clr-danger)';
+        }
+    } finally {
+        if (btn) { btn.disabled = false; btn.textContent = '📋 获取模型'; }
+    }
+}
+
 async function testVerificationAiConfig() {
     const btn = document.getElementById('btnTestVerificationAi');
     const resultEl = document.getElementById('verificationAiTestResult');
@@ -241,12 +348,16 @@ async function testVerificationAiConfig() {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload)
         });
-        const data = await res.json();
-        if (data.success) {
-            resultEl.textContent = '✅ AI 接口探测成功';
+        const data = await safeParseJsonResponse(res);
+        const probe = data.probe || {};
+        if (data.success && data.ok) {
+            const ms = typeof probe.latency_ms === 'number' ? ` (${probe.latency_ms}ms)` : '';
+            const suffix = data.contract_ok === false ? '（连通正常，建议换用支持 JSON 输出的模型）' : '';
+            resultEl.textContent = `✅ AI 接口探测成功${ms}${suffix}`;
             resultEl.style.color = 'var(--clr-success)';
         } else {
-            resultEl.textContent = `❌ ${(data.error && data.error.message) || data.message || '探测失败'}`;
+            const msg = probe.message || (data.error && data.error.message) || data.message || '探测失败';
+            resultEl.textContent = `❌ ${msg}`;
             resultEl.style.color = 'var(--clr-danger)';
         }
     } catch (e) {
@@ -264,7 +375,7 @@ async function testTelegramPush() {
     btn.textContent = '⏳ 发送中…';
     try {
         const res = await fetch('/api/settings/telegram-test', { method: 'POST' });
-        const data = await res.json();
+        const data = await safeParseJsonResponse(res);
         if (data.success) showToast('测试消息已发送，请检查 Telegram', 'success');
         else handleApiError(data, '发送测试消息失败');
     } catch (_) {
@@ -293,7 +404,7 @@ async function syncCfWorkerDomains() {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload)
         });
-        const data = await res.json();
+        const data = await safeParseJsonResponse(res);
         if (data.success) {
             const list = (data.domains || []).map(d => (typeof d === 'string' ? d : d.name || '')).filter(Boolean);
             document.getElementById('settingsCfWorkerDomains').value = list.join(', ');
@@ -344,6 +455,39 @@ async function copyExternalApiKey() {
         return;
     }
     await copyToClipboard(val, 'API Key');
+}
+
+function _buildExternalApiCurlExample(kind = 'code') {
+    const origin = window.location.origin || 'http://127.0.0.1:5000';
+    if (kind === 'health') {
+        return `curl -H "X-API-Key: <你的API_KEY>" "${origin}/api/external/health"`;
+    }
+    return `curl -H "X-API-Key: <你的API_KEY>" "${origin}/api/external/verification-code?email=user@outlook.com&since_minutes=10"`;
+}
+
+function refreshExternalApiGuideExamples() {
+    const originEl = document.getElementById('externalApiBaseOrigin');
+    const codeEl = document.getElementById('externalApiCurlExample');
+    if (originEl) originEl.textContent = window.location.origin || 'http://127.0.0.1:5000';
+    if (codeEl) {
+        codeEl.textContent =
+            `# 1) 验证 Key 与服务状态\n${_buildExternalApiCurlExample('health')}\n\n` +
+            `# 2) 提取指定邮箱近 10 分钟内的最新验证码\n${_buildExternalApiCurlExample('code')}`;
+    }
+}
+
+function toggleExternalApiGuide() {
+    const box = document.getElementById('externalApiGuideBox');
+    const btn = document.getElementById('btnToggleExternalApiGuide');
+    if (!box) return;
+    const willShow = box.style.display === 'none' || !box.style.display;
+    box.style.display = willShow ? 'block' : 'none';
+    if (btn) btn.textContent = willShow ? '📖 收起说明' : '📖 使用说明';
+    if (willShow) refreshExternalApiGuideExamples();
+}
+
+async function copyExternalApiExample(kind) {
+    await copyToClipboard(_buildExternalApiCurlExample(kind), 'curl 示例');
 }
 
 async function downloadDatabaseBackup() {

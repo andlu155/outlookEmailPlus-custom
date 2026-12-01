@@ -22,7 +22,10 @@ from outlook_web.security.crypto import (
 )
 from outlook_web.services import proxy as proxy_service
 from outlook_web.services import webhook_push
-from outlook_web.services.verification_extractor import probe_verification_ai_runtime
+from outlook_web.services.verification_extractor import (
+    fetch_verification_ai_models,
+    probe_verification_ai_runtime,
+)
 from outlook_web.utils.common import mask_secret_value, parse_bool_flag
 
 # ==================== 设置 API ====================
@@ -1229,15 +1232,57 @@ def api_test_webhook() -> Any:
 
 
 @login_required
-def api_test_verification_ai() -> Any:
-    """测试已保存的系统级验证码 AI 配置可用性（连通性优先）。"""
+def api_list_verification_ai_models() -> Any:
+    """使用填写或已保存的 AI Base URL 与 API Key 获取可用模型列表。"""
     data = request.get_json(silent=True) or {}
+
+    raw_base_url = str(data.get("base_url") or "").strip()
+    base_url = raw_base_url or settings_repo.get_verification_ai_base_url()
+
+    if "api_key" in data and str(data.get("api_key") or "").strip():
+        api_key = str(data.get("api_key") or "").strip()
+    else:
+        api_key = settings_repo.get_verification_ai_api_key()
+
+    result = fetch_verification_ai_models(base_url=base_url, api_key=api_key)
+    if not result.get("ok"):
+        return _json_error(
+            "VERIFICATION_AI_MODELS_FAILED",
+            str(result.get("message") or "获取模型列表失败"),
+            status=400,
+            extra={
+                "error_code": result.get("error") or "request_failed",
+                "http_status": result.get("http_status"),
+                "endpoint": result.get("endpoint") or "",
+            },
+        )
+
+    return jsonify(
+        {
+            "success": True,
+            "models": result.get("models") or [],
+            "count": result.get("count") or 0,
+            "endpoint": result.get("endpoint") or "",
+            "latency_ms": result.get("latency_ms"),
+            "message": result.get("message") or "",
+        }
+    )
+
+
+@login_required
+def api_test_verification_ai() -> Any:
+    """测试验证码 AI 配置可用性（支持直接测试表单未保存参数，缺省回退已保存配置）。"""
+    data = request.get_json(silent=True) or {}
+
+    raw_base_url = str(data.get("base_url") or "").strip()
+    raw_model = str(data.get("model") or "").strip()
+    raw_api_key = str(data.get("api_key") or "").strip() if "api_key" in data else ""
 
     ai_config = {
         "enabled": settings_repo.get_verification_ai_enabled(),
-        "base_url": settings_repo.get_verification_ai_base_url(),
-        "api_key": settings_repo.get_verification_ai_api_key(),
-        "model": settings_repo.get_verification_ai_model(),
+        "base_url": raw_base_url or settings_repo.get_verification_ai_base_url(),
+        "api_key": raw_api_key or settings_repo.get_verification_ai_api_key(),
+        "model": raw_model or settings_repo.get_verification_ai_model(),
     }
 
     sample_email = {
@@ -1299,33 +1344,38 @@ def api_sync_cf_worker_domains() -> Any:
     返回：{"success": True, "domains": [...], "default_domain": "...", "message": "..."}
     """
     from outlook_web.services.temp_mail_provider_cf import CloudflareTempMailProvider
-    from outlook_web.services.temp_mail_provider_factory import (
-        TempMailProviderFactoryError,
-    )
 
-    cf_base_url = settings_repo.get_cf_worker_base_url()
+    data = request.get_json(silent=True) or {}
+    raw_base_url = str(data.get("cf_worker_base_url") or "").strip()
+    cf_base_url = raw_base_url or settings_repo.get_cf_worker_base_url()
     if not cf_base_url:
         return _json_error(
             "CF_WORKER_NOT_CONFIGURED",
             "请先配置 CF Worker 地址（cf_worker_base_url）",
             status=400,
         )
+    if not cf_base_url.lower().startswith(("http://", "https://")):
+        return _json_error(
+            "CF_WORKER_URL_INVALID",
+            "CF Worker 地址必须以 http:// 或 https:// 开头",
+            status=400,
+        )
 
     try:
         provider = CloudflareTempMailProvider()
-        result = provider.get_cf_worker_domains()
+        result = provider.get_cf_worker_domains(base_url_override=cf_base_url)
     except Exception as exc:
         return _json_error(
             "CF_WORKER_SYNC_FAILED",
             f"CF Worker 域名同步失败: {exc}",
-            status=502,
+            status=400,
         )
 
     if not result.get("success"):
         return _json_error(
             result.get("error_code") or "CF_WORKER_SYNC_FAILED",
             result.get("error") or "CF Worker 域名同步失败",
-            status=502,
+            status=400,
         )
 
     domains: list[str] = result.get("domains") or []
@@ -1335,7 +1385,7 @@ def api_sync_cf_worker_domains() -> Any:
         return _json_error(
             "CF_WORKER_NO_DOMAINS",
             "CF Worker 未返回任何域名，请检查 CF Worker 配置",
-            status=502,
+            status=400,
         )
 
     # 构建 cf_worker_domains 格式（带 enabled/is_default 标记）

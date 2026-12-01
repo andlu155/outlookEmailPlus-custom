@@ -39,6 +39,11 @@ def create_blueprint() -> Blueprint:
         methods=["POST"],
     )
     bp.add_url_rule(
+        "/api/settings/verification-ai-models",
+        view_func=settings_controller.api_list_verification_ai_models,
+        methods=["POST"],
+    )
+    bp.add_url_rule(
         "/api/settings/verification-ai-test",
         view_func=settings_controller.api_test_verification_ai,
         methods=["POST"],

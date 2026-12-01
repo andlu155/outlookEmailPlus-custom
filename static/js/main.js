@@ -1,3 +1,7 @@
+const MINI_ICON_COPY = `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>`;
+const MINI_ICON_KEY = `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="7.5" cy="15.5" r="5.5"></circle><path d="m21 2-9.6 9.6"></path><path d="m15.5 7.5 3 3L22 7l-3-3"></path></svg>`;
+const MINI_ICON_EDIT = `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"></path><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"></path></svg>`;
+
 // ==================== Outlook Mail Minimalist Workbench Core ====================
 
 let csrfToken = null;
@@ -479,9 +483,9 @@ function renderAccountList() {
                 <div class="account-item-meta">
                     <span class="account-remark-text">${remark || (isImap ? 'IMAP' : 'Outlook')}</span>
                     <div class="account-item-actions" onclick="event.stopPropagation()">
-                        <button type="button" class="btn-icon-mini" onclick="copyToClipboard('${escapeHtml(acc.email)}', '邮箱地址')" data-tip="复制邮箱地址">📋</button>
-                        <button type="button" class="btn-icon-mini" onclick="copyAccountPasswordQuick(${acc.id})" data-tip="复制已保存的账号密码">🔑</button>
-                        <button type="button" class="btn-icon-mini" onclick="showEditAccountModal(${acc.id})" data-tip="编辑分组、备注、凭据或 Telegram 推送开关">✏️</button>
+                        <button type="button" class="btn-icon-mini" aria-label="复制邮箱地址" onclick="copyToClipboard('${escapeHtml(acc.email)}', '邮箱地址')" data-tip="复制邮箱地址">${MINI_ICON_COPY}</button>
+                        <button type="button" class="btn-icon-mini" aria-label="复制账号密码" onclick="copyAccountPasswordQuick(${acc.id})" data-tip="复制已保存的账号密码">${MINI_ICON_KEY}</button>
+                        <button type="button" class="btn-icon-mini" aria-label="编辑账号" onclick="showEditAccountModal(${acc.id})" data-tip="编辑分组、备注、凭据或 Telegram 推送开关">${MINI_ICON_EDIT}</button>
                     </div>
                 </div>
             </div>

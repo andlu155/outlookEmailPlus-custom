@@ -60,19 +60,30 @@
                         </div>
                         <div class="form-group">
                             <label class="form-label" for="settingsVerificationAiBaseUrl"
-                                data-tip="填写 OpenAI 兼容接口地址，例如 https://api.openai.com/v1">AI Base URL</label>
+                                data-tip="填写 OpenAI 兼容接口地址，例如 https://api.openai.com/v1（自动复用全局代理）">AI Base URL</label>
                             <input type="text" class="form-input" id="settingsVerificationAiBaseUrl" placeholder="https://api.openai.com/v1">
                         </div>
-                        <div class="form-row-inline" style="gap:10px;margin-bottom:12px;">
-                            <div style="flex:1;min-width:200px;">
-                                <label class="form-label" for="settingsVerificationAiApiKey"
-                                    data-tip="AI 服务商 API Key（数据库加密存储，保留脱敏占位符提交表示不修改）">AI API Key</label>
-                                <input type="password" class="form-input" id="settingsVerificationAiApiKey" placeholder="sk-..." autocomplete="off">
+                        <div class="form-group">
+                            <label class="form-label" for="settingsVerificationAiApiKey"
+                                data-tip="AI 服务商 API Key（数据库加密存储，保留脱敏占位符提交表示不修改）">AI API Key</label>
+                            <div class="form-row-inline">
+                                <input type="password" class="form-input" id="settingsVerificationAiApiKey" placeholder="sk-..." autocomplete="off" style="flex:1;min-width:200px;">
+                                <button type="button" class="btn btn-sm" id="btnFetchVerificationAiModels" onclick="fetchVerificationAiModels()"
+                                    data-tip="使用上方填写（或已保存）的大模型地址和 Key 拉取接口支持的全部模型列表供下方选择">📋 获取模型</button>
                             </div>
-                            <div style="flex:1;min-width:180px;">
-                                <label class="form-label" for="settingsVerificationAiModel"
-                                    data-tip="调用的模型 ID，例如 gpt-4o-mini、deepseek-chat 等">模型 ID</label>
-                                <input type="text" class="form-input" id="settingsVerificationAiModel" placeholder="gpt-4o-mini">
+                        </div>
+                        <div class="form-group" style="margin-bottom:10px;">
+                            <label class="form-label" for="settingsVerificationAiModel"
+                                data-tip="调用的模型 ID，可点击「获取模型」从列表选择，也可直接手动输入（例如 gpt-4o-mini、deepseek-chat）">模型 ID</label>
+                            <input type="text" class="form-input" id="settingsVerificationAiModel" placeholder="gpt-4o-mini（或先点击上方「获取模型」选择）">
+                            <div class="ai-model-picker-wrap" id="verificationAiModelPickerWrap" style="display:none;">
+                                <div class="form-row-inline" style="gap:8px;margin-top:8px;">
+                                    <input type="text" class="form-input" id="verificationAiModelFilter" placeholder="筛选模型关键词..."
+                                        oninput="filterVerificationAiModels()" style="flex:0 0 170px;display:none;"
+                                        data-tip="输入关键词快速过滤已拉取的模型列表">
+                                    <select class="form-select" id="settingsVerificationAiModelSelect" onchange="onSelectVerificationAiModel()" style="flex:1;min-width:200px;"
+                                        data-tip="从接口返回的全部可用模型中选择一个，选中后自动填入上方「模型 ID」"></select>
+                                </div>
                             </div>
                         </div>
                         <div class="form-row-inline">
@@ -168,7 +179,11 @@
                     </div>
 
                     <div class="settings-section">
-                        <div class="settings-section-title">🔑 对外开放 API（单 Key）</div>
+                        <div class="settings-section-title" style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+                            <span>🔑 对外开放 API（单 Key）</span>
+                            <button type="button" class="btn btn-sm" id="btnToggleExternalApiGuide" onclick="toggleExternalApiGuide()"
+                                data-tip="展开或收起对外开放 API 的鉴权方式、常用接口清单与 curl 调用示例">📖 使用说明</button>
+                        </div>
                         <div class="form-group" style="margin-bottom:0;">
                             <label class="form-label" for="settingsExternalApiKey"
                                 data-tip="供外部脚本通过 X-API-Key 调用 /api/external/* 接口读取邮件与验证码；清空并保存即可关闭对外访问">API Key</label>
@@ -179,6 +194,41 @@
                                     data-tip="使用浏览器安全随机数生成高强度 API Key">🎲 随机生成</button>
                                 <button type="button" class="btn btn-sm" id="btnCopyExternalApiKey" onclick="copyExternalApiKey()"
                                     data-tip="复制完整明文 API Key 到剪贴板">📋 复制</button>
+                            </div>
+                        </div>
+                        <div class="api-guide-box" id="externalApiGuideBox" style="display:none;">
+                            <div class="api-guide-section">
+                                <div class="api-guide-heading">1. 鉴权方式</div>
+                                <div class="api-guide-text">所有接口均不依赖登录态，仅需在 HTTP 请求头传入 <code>X-API-Key: &lt;你的 API Key&gt;</code>；清空 API Key 并保存即可关闭对外访问。</div>
+                            </div>
+                            <div class="api-guide-section">
+                                <div class="api-guide-heading">2. 常用接口清单（服务地址：<code id="externalApiBaseOrigin"></code>）</div>
+                                <table class="api-guide-table">
+                                    <thead>
+                                        <tr><th>方法与路径</th><th>说明与常用参数</th></tr>
+                                    </thead>
+                                    <tbody>
+                                        <tr><td><code>GET /api/external/health</code></td><td>健康检查与 Key 鉴权验证</td></tr>
+                                        <tr><td><code>GET /api/external/verification-code</code></td><td>提取最新验证码；参数 <code>email</code>（必填）、<code>from_contains</code>、<code>subject_contains</code>、<code>since_minutes</code>（默认 10）、<code>code_length</code></td></tr>
+                                        <tr><td><code>GET /api/external/verification-link</code></td><td>提取最新验证链接；参数同上</td></tr>
+                                        <tr><td><code>GET /api/external/messages</code></td><td>读取邮件列表；参数 <code>email</code>（必填）、<code>folder</code>（inbox/junkemail）、<code>top</code>、<code>from_contains</code>、<code>subject_contains</code></td></tr>
+                                        <tr><td><code>GET /api/external/messages/latest</code></td><td>读取最新一封邮件详情；参数 <code>email</code>（必填）</td></tr>
+                                        <tr><td><code>GET /api/external/wait-message</code></td><td>等待新邮件到达；参数 <code>email</code>（必填）、<code>timeout_seconds</code>（默认 30）、<code>poll_interval</code>（默认 5）</td></tr>
+                                        <tr><td><code>POST /api/external/temp-emails/apply</code></td><td>通过 CF Worker 申请临时任务邮箱；JSON <code>{"prefix":"","domain":""}</code>，返回 <code>email</code> 与 <code>task_token</code></td></tr>
+                                    </tbody>
+                                </table>
+                            </div>
+                            <div class="api-guide-section" style="margin-bottom:0;">
+                                <div class="api-guide-heading" style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+                                    <span>3. 快速调用示例（curl）</span>
+                                    <div style="display:flex;gap:6px;">
+                                        <button type="button" class="btn btn-sm" onclick="copyExternalApiExample('code')"
+                                            data-tip="复制获取验证码的 curl 命令模板">📋 复制取码示例</button>
+                                        <button type="button" class="btn btn-sm" onclick="copyExternalApiExample('health')"
+                                            data-tip="复制健康检查的 curl 命令模板">📋 复制测试示例</button>
+                                    </div>
+                                </div>
+                                <pre class="api-guide-code" id="externalApiCurlExample"></pre>
                             </div>
                         </div>
                     </div>

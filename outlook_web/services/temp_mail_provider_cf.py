@@ -740,7 +740,7 @@ class CloudflareTempMailProvider(TempMailProviderBase):
             logger.warning("[cf_provider] clear_messages failed err=%s", exc)
             return False
 
-    def get_cf_worker_domains(self) -> dict[str, Any]:
+    def get_cf_worker_domains(self, *, base_url_override: str | None = None) -> dict[str, Any]:
         """
         查询 CF Worker 的 GET /open_api/settings 接口，
         获取 CF Worker 上配置的可用域名列表（无需鉴权，公开接口）。
@@ -753,7 +753,9 @@ class CloudflareTempMailProvider(TempMailProviderBase):
         用途：管理员可通过此接口将 CF Worker 的实际域名配置同步到本地 settings 表，
         避免手动维护 temp_mail_domains / temp_mail_default_domain。
         """
-        base_url = self._base_url()
+        from outlook_web.services import proxy as proxy_service
+
+        base_url = str(base_url_override or "").strip().rstrip("/") or self._base_url()
         if not base_url:
             return {
                 "success": False,
@@ -761,39 +763,66 @@ class CloudflareTempMailProvider(TempMailProviderBase):
                 "error_code": "TEMP_MAIL_PROVIDER_NOT_CONFIGURED",
             }
 
+        url = f"{base_url}/open_api/settings"
+        proxy_url, force_direct = proxy_service.resolve_system_proxy(target_url=url)
+        proxy_kwargs = proxy_service.build_requests_proxy_kwargs(proxy_url, force_direct=force_direct)
+        headers = {
+            "Accept": "application/json",
+            "User-Agent": "Mozilla/5.0 (compatible; OutlookEmailPlus/3.0)",
+        }
+
         try:
-            url = f"{base_url}/open_api/settings"
             resp = requests.get(
                 url,
+                headers=headers,
                 timeout=_CF_REQUEST_TIMEOUT,
-                **self._proxy_kwargs(url),
+                **proxy_kwargs,
             )
         except requests.Timeout:
             return {
                 "success": False,
-                "error": "CF Worker 请求超时",
+                "error": "CF Worker 请求超时，请检查 Worker 地址或开启全局代理后重试",
                 "error_code": "UPSTREAM_TIMEOUT",
             }
         except requests.RequestException as exc:
+            err_msg = proxy_service.sanitize_proxy_error(exc, proxy_url)
             return {
                 "success": False,
-                "error": f"CF Worker 网络错误: {exc}",
+                "error": f"CF Worker 网络连接失败（如服务器无法直连 Cloudflare 请开启全局代理）: {err_msg}",
                 "error_code": "UPSTREAM_SERVER_ERROR",
             }
 
         if not resp.ok:
+            preview = _sanitize_cf_error_detail(resp.text)[:160]
             return {
                 "success": False,
-                "error": f"CF Worker 查询域名失败 HTTP {resp.status_code}",
+                "error": f"CF Worker 查询域名失败 HTTP {resp.status_code}{f' ({preview})' if preview else ''}",
                 "error_code": _map_cf_http_error(resp.status_code, resp.text),
             }
 
         try:
             data = resp.json()
         except Exception:
+            raw_head = (resp.text or "").lstrip()[:200].lower()
+            if raw_head.startswith("<!doctype") or raw_head.startswith("<html"):
+                return {
+                    "success": False,
+                    "error": (
+                        "CF Worker 返回了 HTML 页面而非 JSON：请确认填写的是 Worker 后端 API 地址"
+                        "（而非前端静态页），或检查 Cloudflare 防火墙/全局代理配置"
+                    ),
+                    "error_code": "UPSTREAM_BAD_PAYLOAD",
+                }
             return {
                 "success": False,
                 "error": "CF Worker 返回非 JSON 响应",
+                "error_code": "UPSTREAM_BAD_PAYLOAD",
+            }
+
+        if not isinstance(data, dict):
+            return {
+                "success": False,
+                "error": "CF Worker 返回了无效的 JSON 结构",
                 "error_code": "UPSTREAM_BAD_PAYLOAD",
             }
 

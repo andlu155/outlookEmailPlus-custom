@@ -198,6 +198,183 @@ def _normalize_verification_ai_endpoint(base_url: str) -> str:
     return value.rstrip("/") + "/chat/completions"
 
 
+def _normalize_verification_ai_models_endpoint(base_url: str) -> str:
+    value = str(base_url or "").strip().rstrip("/")
+    if not value:
+        return ""
+    lower = value.lower()
+    if lower.endswith("/chat/completions"):
+        value = value[: -len("/chat/completions")].rstrip("/")
+    elif lower.endswith("/models"):
+        return value
+    return value + "/models"
+
+
+def _extract_model_ids_from_payload(payload: Any) -> List[str]:
+    candidates: List[Any] = []
+    if isinstance(payload, dict):
+        if isinstance(payload.get("data"), list):
+            candidates = payload["data"]
+        elif isinstance(payload.get("models"), list):
+            candidates = payload["models"]
+    elif isinstance(payload, list):
+        candidates = payload
+
+    model_ids: List[str] = []
+    seen: set[str] = set()
+    for item in candidates:
+        model_id = ""
+        if isinstance(item, str):
+            model_id = item.strip()
+        elif isinstance(item, dict):
+            raw = item.get("id") or item.get("name") or item.get("model") or ""
+            model_id = str(raw).strip()
+        if model_id.startswith("models/"):
+            model_id = model_id[len("models/") :].strip()
+        if not model_id or model_id in seen:
+            continue
+        seen.add(model_id)
+        model_ids.append(model_id)
+
+    model_ids.sort(key=lambda item: item.lower())
+    return model_ids
+
+
+def fetch_verification_ai_models(
+    *,
+    base_url: str,
+    api_key: str = "",
+    timeout_seconds: int = 12,
+) -> Dict[str, Any]:
+    """从 OpenAI 兼容接口拉取可用模型列表（自动支持全局代理）。"""
+    from outlook_web.services import proxy as proxy_service
+
+    raw_base = str(base_url or "").strip()
+    if not raw_base:
+        return {
+            "ok": False,
+            "error": "base_url_required",
+            "message": "请先填写 AI Base URL",
+        }
+    if not raw_base.lower().startswith(("http://", "https://")):
+        return {
+            "ok": False,
+            "error": "base_url_invalid",
+            "message": "AI Base URL 必须以 http:// 或 https:// 开头",
+        }
+
+    endpoint = _normalize_verification_ai_models_endpoint(raw_base)
+    fallback_endpoint = ""
+    trimmed_base = raw_base.rstrip("/")
+    if not trimmed_base.lower().endswith(("/v1", "/models", "/chat/completions")):
+        fallback_endpoint = trimmed_base + "/v1/models"
+
+    headers: Dict[str, str] = {"Accept": "application/json"}
+    clean_key = str(api_key or "").strip()
+    if clean_key:
+        headers["Authorization"] = f"Bearer {clean_key}"
+
+    started = time.monotonic()
+    last_error: Dict[str, Any] = {}
+    endpoints_to_try = [endpoint] + ([fallback_endpoint] if fallback_endpoint else [])
+
+    for idx, target_url in enumerate(endpoints_to_try):
+        proxy_url, force_direct = proxy_service.resolve_system_proxy(target_url=target_url)
+        proxy_kwargs = proxy_service.build_requests_proxy_kwargs(proxy_url, force_direct=force_direct)
+        try:
+            response = requests.get(
+                target_url,
+                headers=headers,
+                timeout=max(1, int(timeout_seconds)),
+                **proxy_kwargs,
+            )
+        except requests.Timeout:
+            return {
+                "ok": False,
+                "error": "request_timeout",
+                "message": "获取模型列表超时，请检查 AI Base URL 或全局代理配置",
+                "endpoint": target_url,
+                "latency_ms": int((time.monotonic() - started) * 1000),
+            }
+        except Exception as exc:
+            err_msg = proxy_service.sanitize_proxy_error(exc, proxy_url)
+            return {
+                "ok": False,
+                "error": "request_failed",
+                "message": f"请求模型列表失败：{err_msg}",
+                "endpoint": target_url,
+                "latency_ms": int((time.monotonic() - started) * 1000),
+            }
+
+        latency_ms = int((time.monotonic() - started) * 1000)
+        if response.status_code == 404 and idx == 0 and len(endpoints_to_try) > 1:
+            continue
+
+        if response.status_code in (401, 403):
+            return {
+                "ok": False,
+                "error": "unauthorized",
+                "message": f"API Key 鉴权失败 (HTTP {response.status_code})，请检查 AI API Key",
+                "endpoint": target_url,
+                "http_status": response.status_code,
+                "latency_ms": latency_ms,
+            }
+
+        if response.status_code >= 400:
+            preview = (response.text or "").strip()[:200]
+            last_error = {
+                "ok": False,
+                "error": "http_error",
+                "message": f"模型列表接口返回 HTTP {response.status_code}{f'：{preview}' if preview else ''}",
+                "endpoint": target_url,
+                "http_status": response.status_code,
+                "latency_ms": latency_ms,
+            }
+            break
+
+        try:
+            payload = response.json()
+        except Exception:
+            last_error = {
+                "ok": False,
+                "error": "invalid_response_format",
+                "message": "模型列表接口返回了非 JSON 响应，请检查 AI Base URL 是否填写正确",
+                "endpoint": target_url,
+                "http_status": response.status_code,
+                "latency_ms": latency_ms,
+            }
+            if idx == 0 and len(endpoints_to_try) > 1:
+                continue
+            break
+
+        models = _extract_model_ids_from_payload(payload)
+        if not models:
+            return {
+                "ok": False,
+                "error": "no_models_found",
+                "message": "接口已连通，但未返回任何可用模型",
+                "endpoint": target_url,
+                "http_status": response.status_code,
+                "latency_ms": latency_ms,
+            }
+
+        return {
+            "ok": True,
+            "models": models,
+            "count": len(models),
+            "endpoint": target_url,
+            "http_status": response.status_code,
+            "latency_ms": latency_ms,
+            "message": f"成功获取 {len(models)} 个可用模型",
+        }
+
+    return last_error or {
+        "ok": False,
+        "error": "request_failed",
+        "message": "获取模型列表失败",
+    }
+
+
 def _parse_verification_ai_content(raw_content: str) -> Optional[Dict[str, Any]]:
     text = str(raw_content or "").strip()
     if not text:
